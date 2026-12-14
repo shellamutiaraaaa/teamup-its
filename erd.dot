@@ -1,0 +1,59 @@
+digraph ERD {
+  graph [rankdir=LR, fontname="Helvetica", bgcolor="white", pad=0.4, nodesep=0.6, ranksep=1.1, label="ERD TeamUp (SQLite)", labelloc=t, fontsize=20];
+  node [shape=plain, fontname="Helvetica", fontsize=12];
+  edge [fontname="Helvetica", fontsize=11, color="#0b3d91", arrowhead=crow, arrowtail=tee, dir=both];
+
+  users [label=<
+  <table border="0" cellborder="1" cellspacing="0" cellpadding="6">
+   <tr><td bgcolor="#0b3d91"><font color="white"><b>users</b> (data awal)</font></td></tr>
+   <tr><td align="left" port="id"><b>id</b> INTEGER PK</td></tr>
+   <tr><td align="left">nama TEXT</td></tr>
+   <tr><td align="left">nrp TEXT UNIQUE</td></tr>
+   <tr><td align="left">departemen TEXT</td></tr>
+   <tr><td align="left">kompetensi TEXT</td></tr>
+  </table>>];
+
+  competitions [label=<
+  <table border="0" cellborder="1" cellspacing="0" cellpadding="6">
+   <tr><td bgcolor="#0b3d91"><font color="white"><b>competitions</b> (data awal)</font></td></tr>
+   <tr><td align="left" port="id"><b>id</b> INTEGER PK</td></tr>
+   <tr><td align="left">nama TEXT</td></tr>
+   <tr><td align="left">kategori TEXT</td></tr>
+   <tr><td align="left">penyelenggara TEXT</td></tr>
+   <tr><td align="left">tingkat TEXT</td></tr>
+   <tr><td align="left">deadline TEXT</td></tr>
+   <tr><td align="left">min_anggota INTEGER</td></tr>
+   <tr><td align="left">max_anggota INTEGER</td></tr>
+  </table>>];
+
+  teams [label=<
+  <table border="0" cellborder="1" cellspacing="0" cellpadding="6">
+   <tr><td bgcolor="#1f8a4c"><font color="white"><b>teams</b> (tabel utama, CRUD)</font></td></tr>
+   <tr><td align="left" port="id"><b>id</b> INTEGER PK</td></tr>
+   <tr><td align="left">nama_tim TEXT</td></tr>
+   <tr><td align="left" port="comp"><i>competition_id</i> INTEGER FK</td></tr>
+   <tr><td align="left" port="ketua"><i>ketua_id</i> INTEGER FK</td></tr>
+   <tr><td align="left">kebutuhan TEXT</td></tr>
+   <tr><td align="left">kuota INTEGER</td></tr>
+   <tr><td align="left">status_rekrutmen TEXT (Open/Full/Closed)</td></tr>
+   <tr><td align="left">created_at TEXT</td></tr>
+  </table>>];
+
+  apps [label=<
+  <table border="0" cellborder="1" cellspacing="0" cellpadding="6">
+   <tr><td bgcolor="#1f8a4c"><font color="white"><b>team_applications</b> (CRUD)</font></td></tr>
+   <tr><td align="left"><b>id</b> INTEGER PK</td></tr>
+   <tr><td align="left" port="team"><i>team_id</i> INTEGER FK</td></tr>
+   <tr><td align="left" port="user"><i>user_id</i> INTEGER FK</td></tr>
+   <tr><td align="left">posisi TEXT</td></tr>
+   <tr><td align="left">alasan TEXT</td></tr>
+   <tr><td align="left">status TEXT (Menunggu/Diterima/Ditolak)</td></tr>
+   <tr><td align="left">created_at TEXT</td></tr>
+   <tr><td align="left">UNIQUE(team_id, user_id)</td></tr>
+  </table>>];
+
+  competitions:id -> teams:comp [label="1 : N\ndiikuti"];
+  users:id -> teams:ketua [label="1 : N\nmembuat (ketua)"];
+  teams:id -> apps:team [label="1 : N\nmenerima"];
+  users:id -> apps:user [label="1 : N\nmengajukan"];
+}
