@@ -1,260 +1,180 @@
-// =====================================================================
-// TeamUp - Lapis 2: Backend (Express pada Node.js)
-// Menyediakan endpoint GET, POST, PUT, DELETE dan menjalankan aturan bisnis.
-// Jalankan: npm start  ->  http://localhost:3000
-// =====================================================================
 import express from 'express';
-import cors from 'cors';
-import db from './database.mjs';
-
+import { all, one, run, date } from './database.mjs';
 const app = express();
-app.use(cors());
-app.use(express.json());
-
-// ---------------------------------------------------------------------
-// Fungsi bantu
-// ---------------------------------------------------------------------
-const hariIni = () => {
-  const d = new Date();
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+export default app;
+app.use(express.json({
+  limit: '32kb'
+}));
+const check = (ok, msg = 'Akses ditolak') => {
+  if (!ok) throw new Error(msg);
 };
-const teks = (v) => (typeof v === 'string' ? v.trim() : '');
-const gagal = (res, kode, pesan) => res.status(kode).json({ pesan });
-
-// ---------------------------------------------------------------------
-// Prepared statement (tanda ? = placeholder, mencegah SQL injection)
-// ---------------------------------------------------------------------
-const q = {
-  semuaUser: db.prepare('SELECT * FROM users ORDER BY nama'),
-  cariUser: db.prepare('SELECT * FROM users WHERE id = ?'),
-
-  semuaLomba: db.prepare('SELECT * FROM competitions ORDER BY deadline'),
-  cariLomba: db.prepare('SELECT * FROM competitions WHERE id = ?'),
-
-  semuaTim: db.prepare(`
-    SELECT t.*, c.nama AS nama_lomba, c.deadline, c.kategori,
-           u.nama AS nama_ketua,
-           (SELECT COUNT(*) FROM team_applications a
-             WHERE a.team_id = t.id AND a.status = 'Diterima') AS jumlah_diterima
-    FROM teams t
-    JOIN competitions c ON c.id = t.competition_id
-    JOIN users u ON u.id = t.ketua_id
-    ORDER BY t.id DESC`),
-  cariTim: db.prepare(`
-    SELECT t.*, c.deadline, c.max_anggota,
-           (SELECT COUNT(*) FROM team_applications a
-             WHERE a.team_id = t.id AND a.status = 'Diterima') AS jumlah_diterima
-    FROM teams t JOIN competitions c ON c.id = t.competition_id
-    WHERE t.id = ?`),
-  tambahTim: db.prepare(`
-    INSERT INTO teams (nama_tim, competition_id, ketua_id, kebutuhan, kuota)
-    VALUES (?, ?, ?, ?, ?)`),
-  ubahTim: db.prepare(`
-    UPDATE teams SET nama_tim = ?, competition_id = ?, kebutuhan = ?, kuota = ?, status_rekrutmen = ?
-    WHERE id = ?`),
-  ubahStatusTim: db.prepare('UPDATE teams SET status_rekrutmen = ? WHERE id = ?'),
-  hapusTim: db.prepare('DELETE FROM teams WHERE id = ?'),
-
-  semuaAjuan: db.prepare(`
-    SELECT a.*, u.nama AS nama_pelamar, u.departemen, u.kompetensi
-    FROM team_applications a JOIN users u ON u.id = a.user_id
-    WHERE a.team_id = ? ORDER BY a.id DESC`),
-  cariAjuan: db.prepare('SELECT * FROM team_applications WHERE id = ?'),
-  cekDuplikat: db.prepare('SELECT id FROM team_applications WHERE team_id = ? AND user_id = ?'),
-  tambahAjuan: db.prepare(`
-    INSERT INTO team_applications (team_id, user_id, posisi, alasan) VALUES (?, ?, ?, ?)`),
-  ubahAjuan: db.prepare('UPDATE team_applications SET posisi = ?, alasan = ? WHERE id = ?'),
-  ubahStatusAjuan: db.prepare('UPDATE team_applications SET status = ? WHERE id = ?'),
-  hapusAjuan: db.prepare('DELETE FROM team_applications WHERE id = ?'),
-};
-
-// BR-05: status rekrutmen otomatis menjadi Full saat kuota terpenuhi
-// (dan kembali Open bila kuota dinaikkan), kecuali ketua memilih Closed.
-function hitungStatus(statusDiminta, kuota, jumlahDiterima) {
-  if (statusDiminta === 'Closed') return 'Closed';
-  return jumlahDiterima >= kuota ? 'Full' : 'Open';
+const members = t => [t.leader, ...all("SELECT uid FROM applications WHERE tid=? AND status='Diterima'", t.id).map(a => a.uid)];
+const locked = t => one('SELECT id FROM registrations WHERE tid=?', t.id);
+const available = c => c?.approved && c.status === 'Open' && c.deadline >= date() && one('SELECT active AND verified ok FROM users WHERE id=?', c.owner).ok;
+const recruiting = t => available(one('SELECT * FROM competitions WHERE id=?', t.cid)) && t.opened && !locked(t) && t.deadline >= date();
+function state(u) {
+  const admin = u.role === 'admin';
+  const competitions = all("SELECT * FROM competitions WHERE (approved AND status!='Draft' AND owner IN (SELECT id FROM users WHERE verified AND active)) OR owner=? OR ? ORDER BY deadline", u.id, +admin);
+  const teams = all('SELECT * FROM teams').filter(t => competitions.some(c => c.id === t.cid)).map(t => {
+    const people = members(t);
+    return {
+      ...t,
+      people,
+      locked: !!locked(t),
+      state: people.length >= t.capacity ? 'Full' : recruiting(t) ? 'Open' : 'Closed'
+    };
+  });
+  return {
+    today: date(),
+    me: u,
+    users: all('SELECT * FROM users'),
+    competitions,
+    teams,
+    categories: all('SELECT name FROM categories').map(x => x.name),
+    applications: all('SELECT * FROM applications WHERE uid=? OR tid IN (SELECT id FROM teams WHERE leader=?)', u.id, u.id),
+    registrations: all('SELECT * FROM registrations WHERE cid IN (SELECT id FROM competitions WHERE owner=?) OR id IN (SELECT rid FROM participants WHERE uid=?)', u.id, u.id),
+    bookmarks: all('SELECT cid FROM bookmarks WHERE uid=?', u.id).map(x => x.cid),
+    reports: admin ? all('SELECT * FROM reports') : []
+  };
 }
-
-// ---------------------------------------------------------------------
-// USERS & COMPETITIONS (data awal, hanya dibaca)
-// ---------------------------------------------------------------------
-app.get('/users', (req, res) => res.json(q.semuaUser.all()));
-app.get('/competitions', (req, res) => res.json(q.semuaLomba.all()));
-
-// ---------------------------------------------------------------------
-// TEAMS - tabel utama (CRUD penuh)
-// ---------------------------------------------------------------------
-app.get('/teams', (req, res) => res.json(q.semuaTim.all()));
-
-app.get('/teams/:id', (req, res) => {
-  const tim = q.cariTim.get(Number(req.params.id));
-  if (!tim) return gagal(res, 404, 'Tim tidak ditemukan.');
-  res.json(tim);
-});
-
-// Validasi input tim (dipakai oleh POST dan PUT)
-function validasiTim(body) {
-  const nama_tim = teks(body.nama_tim);
-  const kebutuhan = teks(body.kebutuhan);
-  const competition_id = Number(body.competition_id);
-  const kuota = Number(body.kuota);
-
-  if (nama_tim.length < 3) return { error: 'Nama tim minimal 3 karakter.' };
-  if (!kebutuhan) return { error: 'Kebutuhan anggota wajib diisi.' };
-  if (!Number.isInteger(kuota) || kuota < 1)
-    return { error: 'Kuota harus bilangan bulat minimal 1.' };
-
-  const lomba = q.cariLomba.get(competition_id);
-  if (!lomba) return { error: 'Kompetisi tidak ditemukan.' };
-
-  // Kuota + ketua tidak boleh melebihi batas anggota kompetisi
-  if (kuota + 1 > lomba.max_anggota)
-    return { error: `Kuota terlalu besar. Kompetisi ini maksimal ${lomba.max_anggota} orang termasuk ketua.` };
-
-  return { nama_tim, kebutuhan, competition_id, kuota, lomba };
+export function handle(uid, method, path, b = {}) {
+  const u = one('SELECT * FROM users WHERE id=?', uid);
+  check(u?.active, 'Akun tidak aktif. Pilih akun lain.');
+  const [resource, key] = path.split('/');
+  const id = Number(key) || 0;
+  const post = method === 'POST',
+    put = method === 'PUT',
+    del = method === 'DELETE';
+  const str = (k, min = 1, max = 500) => {
+    const v = String(b[k] ?? '').trim();
+    check(v.length >= min && v.length <= max, 'Panjang isian harus ' + min + '–' + max + ' karakter.');
+    return v;
+  };
+  const num = (k, min = 1, max = 9999) => {
+    const v = Number(b[k]);
+    check(String(b[k] ?? '').trim() && Number.isInteger(v) && v >= min && v <= max, 'Angka harus bulat antara ' + min + ' dan ' + max + '.');
+    return v;
+  };
+  const pick = (k, options) => {
+    check(options.includes(b[k]), 'Pilihan tidak valid.');
+    return b[k];
+  };
+  const link = k => {
+    const v = str(k, 0);
+    check(!v || /^https:\/\/[^\s]+$/i.test(v), 'Gunakan tautan https://');
+    return v;
+  };
+  const day = (k, min, max = '9999-12-31') => {
+    const v = str(k);
+    check(/^\d{4}-\d\d-\d\d$/.test(v) && v >= min && v <= max && Number.isFinite(Date.parse(v)) && new Date(v).toISOString().startsWith(v), 'Tanggal harus antara ' + min + ' dan ' + max + '.');
+    return v;
+  };
+  const student = u.role === 'student',
+    admin = u.role === 'admin';
+  const team = i => one('SELECT * FROM teams WHERE id=?', i);
+  const contest = i => one('SELECT * FROM competitions WHERE id=?', i);
+  if (method === 'GET' && resource === 'state') return state(u);
+  if (resource === 'profile' && put) {
+    run('UPDATE users SET name=?,dept=?,year=?,skills=?,interest=?,portfolio=? WHERE id=?', str('name', 2, 65), str('dept'), str('year', 0, 4), str('skills', 0), str('interest', 0), str('portfolio', 0), uid);
+  } else if (resource === 'bookmarks' && student && (post || del)) {
+    check(contest(id)?.approved);
+    run(post ? 'INSERT OR IGNORE INTO bookmarks VALUES(?,?)' : 'DELETE FROM bookmarks WHERE uid=? AND cid=?', uid, id);
+  } else if (resource === 'teams' && student) {
+    const t = team(id);
+    if (!post) check(t?.leader === uid);
+    check(!t || !locked(t), 'Tim terdaftar tidak bisa diubah.');
+    if (del) {
+      check(members(t).length === 1, 'Keluarkan anggota sebelum menghapus tim.');
+      run('DELETE FROM teams WHERE id=?', id);
+    } else {
+      check(put || post);
+      const c = contest(post ? num('cid') : t.cid);
+      check(available(c) && c.maximum > 1, 'Kompetisi tertutup atau khusus individu.');
+      const args = [str('name', 2, 50), str('needs', 2, 160), num('capacity', Math.max(c.minimum, post ? 1 : members(t).length), c.maximum), day('deadline', date(), c.deadline), num('opened', 0, 1)];
+      if (post) run('INSERT INTO teams(name,needs,capacity,deadline,opened,leader,cid) VALUES(?,?,?,?,?,?,?)', ...args, uid, c.id);else run('UPDATE teams SET name=?,needs=?,capacity=?,deadline=?,opened=? WHERE id=?', ...args, id);
+    }
+  } else if (resource === 'applications' && student) {
+    const a = one('SELECT * FROM applications WHERE id=?', id);
+    const t = team(post ? num('tid') : a?.tid || 0);
+    check(t && !locked(t), 'Tim tidak tersedia atau sudah terdaftar.');
+    if (post) {
+      const type = pick('type', ['invite', 'apply']);
+      const target = type === 'invite' ? num('uid') : uid;
+      check(type === 'invite' ? t.leader === uid : t.leader !== uid);
+      check(target !== t.leader && one("SELECT id FROM users WHERE id=? AND active AND role='student'", target));
+      check(recruiting(t) && members(t).length < t.capacity, 'Rekrutmen sudah ditutup atau penuh.');
+      check(!one('SELECT id FROM applications WHERE uid=? AND tid=?', target, t.id), 'Pengajuan atau undangan sudah ada.');
+      run("INSERT INTO applications(tid,uid,type,message,status) VALUES(?,?,?,?,'Menunggu')", t.id, target, type, str('message'));
+    } else if (del) {
+      check(a.status === 'Menunggu', 'Hanya pengajuan yang menunggu bisa dibatalkan.');
+      check(uid === (a.type === 'invite' ? t.leader : a.uid));
+      run('DELETE FROM applications WHERE id=?', id);
+    } else if (put) {
+      const status = pick('status', ['Diterima', 'Ditolak', 'Dikeluarkan']);
+      if (status === 'Dikeluarkan') check(t.leader === uid && a.status === 'Diterima');else {
+        check(a.status === 'Menunggu' && uid === (a.type === 'invite' ? a.uid : t.leader));
+        if (status === 'Diterima') check(recruiting(t) && members(t).length < t.capacity, 'Kuota penuh atau rekrutmen ditutup.');
+      }
+      run('UPDATE applications SET status=? WHERE id=?', status, id);
+    } else check(false);
+  } else if (resource === 'registrations' && post && student) {
+    const c = contest(num('cid')),
+      t = b.tid ? team(num('tid')) : null;
+    check(available(c) && !c.url, 'Gunakan jalur resmi atau periksa tenggat.');
+    if (b.tid) check(t?.leader === uid && t.cid === c.id);
+    const list = t ? members(t) : [uid];
+    check(list.length >= c.minimum && list.length <= c.maximum, 'Jumlah anggota belum memenuhi syarat.');
+    check(one('SELECT count(*) n FROM registrations WHERE cid=?', c.id).n < c.quota, 'Kuota pendaftaran penuh.');
+    for (const p of list) check(one('SELECT active FROM users WHERE id=?', p).active && !one('SELECT rid FROM participants WHERE uid=? AND cid=?', p, c.id), 'Ada peserta nonaktif atau sudah terdaftar.');
+    const contact = str('contact', 5, 120);
+    check(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contact), 'Email tidak valid.');
+    const rid = run('INSERT INTO registrations(cid,uid,tid,contact) VALUES(?,?,?,?)', c.id, uid, t?.id ?? null, contact).lastInsertRowid;
+    for (const p of list) run('INSERT INTO participants VALUES(?,?,?)', rid, c.id, p);
+    if (t) run("UPDATE applications SET status='Ditolak' WHERE tid=? AND status='Menunggu'", t.id);
+  } else if (resource === 'registrations' && put) {
+    const r = one('SELECT * FROM registrations WHERE id=?', id);
+    check(r && contest(r.cid).owner === uid);
+    run('UPDATE registrations SET status=? WHERE id=?', pick('status', ['Diverifikasi', 'Perlu revisi']), id);
+  } else if (resource === 'competitions' && u.role === 'org') {
+    const c = contest(id);
+    check(post || c?.owner === uid);
+    if (del) {
+      check(!one('SELECT id FROM teams WHERE cid=?', id) && !one('SELECT id FROM registrations WHERE cid=?', id), 'Masih ada tim atau pendaftaran.');
+      run('DELETE FROM competitions WHERE id=?', id);
+    } else {
+      check(post || put);
+      const status = pick('status', ['Draft', 'Open', 'Closed', 'Completed']);
+      check(u.verified || status === 'Draft', 'Tunggu verifikasi admin.');
+      const min = num('minimum', 1, 50),
+        dateEnd = day('deadline', status === 'Open' ? date() : '2000-01-01');
+      const args = [str('title', 3, 80), pick('category', all('SELECT name FROM categories').map(x => x.name)), pick('kind', ['Internal ITS', 'Eksternal', 'PKM']), str('level'), num('fee', 0, 99999999), dateEnd, day('event', dateEnd), min, num('maximum', min, 50), num('quota'), str('description'), str('rules'), link('guide'), link('url'), status];
+      if (post) run('INSERT INTO competitions(title,category,kind,level,fee,deadline,event,minimum,maximum,quota,description,rules,guide,url,status,approved,owner) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)', ...args, uid);else {
+        const used = one('SELECT id FROM teams WHERE cid=?', id) || one('SELECT id FROM registrations WHERE cid=?', id);
+        if (used) check(status !== 'Draft' && min === c.minimum && args[8] === c.maximum && args[13] === c.url && args[9] >= one('SELECT count(*) n FROM registrations WHERE cid=?', id).n, 'Ada tim atau peserta. Pertahankan batas anggota, jalur daftar dan kuota yang cukup.');
+        const same = args.slice(0, -1).every((v, i) => v === Object.values(c)[i + 2]);
+        run('UPDATE competitions SET title=?,category=?,kind=?,level=?,fee=?,deadline=?,event=?,minimum=?,maximum=?,quota=?,description=?,rules=?,guide=?,url=?,status=?,approved=? WHERE id=?', ...args, same && status !== 'Draft' ? c.approved : 0, id);
+      }
+    }
+  } else if (resource === 'news' && put && contest(id)?.owner === uid) run('UPDATE competitions SET news=? WHERE id=?', str('news'), id);else if (resource === 'reports' && post) run('INSERT INTO reports(uid,reason) VALUES(?,?)', uid, str('reason'));else if (admin && put && resource === 'reports') run('UPDATE reports SET done=1 WHERE id=?', id);else if (admin && post && resource === 'categories') run('INSERT INTO categories VALUES(?)', str('name', 2, 30));else if (admin && del && resource === 'categories') run('DELETE FROM categories WHERE name=?', str('name'));else if (admin && put && resource === 'users' && id !== uid) {
+    const field = pick('field', ['active', 'verified']);
+    run('UPDATE users SET ' + field + '=1-' + field + ' WHERE id=?', id);
+  } else if (admin && put && resource === 'approval') {
+    const c = contest(id);
+    check(c && c.status !== 'Draft' && one('SELECT verified FROM users WHERE id=?', c.owner).verified, 'Verifikasi penyelenggara dahulu.');
+    run('UPDATE competitions SET approved=1-approved WHERE id=?', id);
+  } else check(false);
+  return state(one('SELECT * FROM users WHERE id=?', uid));
 }
-
-app.post('/teams', (req, res) => {
-  const v = validasiTim(req.body);
-  if (v.error) return gagal(res, 400, v.error);
-
-  const ketua_id = Number(req.body.ketua_id);
-  if (!q.cariUser.get(ketua_id)) return gagal(res, 400, 'Ketua tim tidak ditemukan.');
-
-  // BR-06: kompetisi yang lewat deadline tidak menerima tim baru
-  if (v.lomba.deadline < hariIni())
-    return gagal(res, 400, 'Deadline kompetisi sudah lewat. Tim baru tidak bisa dibuat.');
-
-  const hasil = q.tambahTim.run(v.nama_tim, v.competition_id, ketua_id, v.kebutuhan, v.kuota);
-  res.status(201).json(q.cariTim.get(Number(hasil.lastInsertRowid)));
-});
-
-app.put('/teams/:id', (req, res) => {
-  const id = Number(req.params.id);
-  const tim = q.cariTim.get(id);
-  if (!tim) return gagal(res, 404, 'Tim tidak ditemukan.');
-
-  const v = validasiTim(req.body);
-  if (v.error) return gagal(res, 400, v.error);
-
-  // BR-03: kuota tidak boleh lebih kecil dari anggota yang sudah diterima
-  if (v.kuota < tim.jumlah_diterima)
-    return gagal(res, 400, `Kuota tidak boleh kurang dari ${tim.jumlah_diterima} anggota yang sudah diterima.`);
-
-  const status = hitungStatus(req.body.status_rekrutmen, v.kuota, tim.jumlah_diterima);
-  q.ubahTim.run(v.nama_tim, v.competition_id, v.kebutuhan, v.kuota, status, id);
-  res.json(q.cariTim.get(id));
-});
-
-app.delete('/teams/:id', (req, res) => {
-  const id = Number(req.params.id);
-  if (!q.cariTim.get(id)) return gagal(res, 404, 'Tim tidak ditemukan.');
-  q.hapusTim.run(id); // pengajuan ikut terhapus (ON DELETE CASCADE)
-  res.status(204).end();
-});
-
-// ---------------------------------------------------------------------
-// TEAM APPLICATIONS - pengajuan bergabung (CRUD + aturan bisnis)
-// ---------------------------------------------------------------------
-app.get('/teams/:id/applications', (req, res) => {
-  res.json(q.semuaAjuan.all(Number(req.params.id)));
-});
-
-app.post('/applications', (req, res) => {
-  const team_id = Number(req.body.team_id);
-  const user_id = Number(req.body.user_id);
-  const posisi = teks(req.body.posisi);
-  const alasan = teks(req.body.alasan);
-
-  const tim = q.cariTim.get(team_id);
-  if (!tim) return gagal(res, 404, 'Tim tidak ditemukan.');
-  if (!q.cariUser.get(user_id)) return gagal(res, 400, 'Mahasiswa tidak ditemukan.');
-  if (!posisi) return gagal(res, 400, 'Posisi wajib diisi.');
-  if (alasan.length < 10) return gagal(res, 400, 'Alasan minimal 10 karakter.');
-  if (tim.ketua_id === user_id) return gagal(res, 400, 'Ketua tidak perlu melamar ke timnya sendiri.');
-
-  // BR-01: satu mahasiswa hanya boleh melamar sekali ke tim yang sama
-  if (q.cekDuplikat.get(team_id, user_id))
-    return gagal(res, 409, 'Kamu sudah pernah mengajukan diri ke tim ini.');
-
-  // BR-02: pengajuan hanya bisa saat rekrutmen Open dan deadline belum lewat
-  if (tim.status_rekrutmen !== 'Open')
-    return gagal(res, 400, `Rekrutmen tim ini berstatus ${tim.status_rekrutmen}. Pengajuan ditolak.`);
-  if (tim.deadline < hariIni())
-    return gagal(res, 400, 'Deadline kompetisi sudah lewat. Pengajuan ditolak.');
-
-  const hasil = q.tambahAjuan.run(team_id, user_id, posisi, alasan);
-  res.status(201).json(q.cariAjuan.get(Number(hasil.lastInsertRowid)));
-});
-
-// Ubah isi pengajuan (hanya selama masih Menunggu)
-app.put('/applications/:id', (req, res) => {
-  const id = Number(req.params.id);
-  const ajuan = q.cariAjuan.get(id);
-  if (!ajuan) return gagal(res, 404, 'Pengajuan tidak ditemukan.');
-  if (ajuan.status !== 'Menunggu')
-    return gagal(res, 400, 'Pengajuan yang sudah diproses tidak bisa diubah.');
-
-  const posisi = teks(req.body.posisi);
-  const alasan = teks(req.body.alasan);
-  if (!posisi) return gagal(res, 400, 'Posisi wajib diisi.');
-  if (alasan.length < 10) return gagal(res, 400, 'Alasan minimal 10 karakter.');
-
-  q.ubahAjuan.run(posisi, alasan, id);
-  res.json(q.cariAjuan.get(id));
-});
-
-// Terima / tolak pengajuan
-app.put('/applications/:id/status', (req, res) => {
-  const id = Number(req.params.id);
-  const status = req.body.status;
-  const pelaku = Number(req.body.acting_user_id);
-
-  const ajuan = q.cariAjuan.get(id);
-  if (!ajuan) return gagal(res, 404, 'Pengajuan tidak ditemukan.');
-  if (!['Diterima', 'Ditolak'].includes(status))
-    return gagal(res, 400, 'Status harus Diterima atau Ditolak.');
-
-  const tim = q.cariTim.get(ajuan.team_id);
-
-  // BR-04: hanya ketua tim yang boleh menerima atau menolak
-  if (tim.ketua_id !== pelaku)
-    return gagal(res, 403, 'Hanya ketua tim yang dapat menerima atau menolak pengajuan.');
-
-  if (ajuan.status !== 'Menunggu')
-    return gagal(res, 400, 'Pengajuan ini sudah diproses sebelumnya.');
-
-  if (status === 'Diterima') {
-    // BR-03: jumlah anggota tidak boleh melebihi kuota
-    if (tim.jumlah_diterima >= tim.kuota)
-      return gagal(res, 400, 'Kuota tim sudah penuh. Pengajuan tidak bisa diterima.');
+app.use('/api', (req, res) => {
+  try {
+    run('BEGIN IMMEDIATE');
+    const result = handle(Number(req.get('X-Demo-User') || 1), req.method, req.path.slice(1), req.body);
+    run('COMMIT');
+    res.json(result);
+  } catch (e) {
+    run('ROLLBACK');
+    res.status(400).json({
+      error: e.code ? 'Data tidak valid, duplikat atau masih digunakan.' : e.message
+    });
   }
-
-  q.ubahStatusAjuan.run(status, id);
-
-  // BR-05: perbarui status rekrutmen otomatis
-  const timBaru = q.cariTim.get(tim.id);
-  q.ubahStatusTim.run(
-    hitungStatus(timBaru.status_rekrutmen, timBaru.kuota, timBaru.jumlah_diterima),
-    tim.id
-  );
-
-  res.json(q.cariAjuan.get(id));
 });
-
-app.delete('/applications/:id', (req, res) => {
-  const id = Number(req.params.id);
-  const ajuan = q.cariAjuan.get(id);
-  if (!ajuan) return gagal(res, 404, 'Pengajuan tidak ditemukan.');
-
-  // BR-11: pengajuan yang sudah Diterima tidak bisa dibatalkan biasa
-  if (ajuan.status === 'Diterima')
-    return gagal(res, 400, 'Pengajuan yang sudah diterima tidak bisa dibatalkan.');
-
-  q.hapusAjuan.run(id);
-  res.status(204).end();
-});
-
-// ---------------------------------------------------------------------
-app.listen(3000, () => console.log('Backend TeamUp berjalan di http://localhost:3000'));
